@@ -265,9 +265,9 @@ pub(crate) enum FormatErrorInner {
     /// `UnexpectedRestartOfDataChunkSequence{kind: IDAT}` indicates that there were "intervening
     /// chunks".
     ///
-    /// The APNG spec doesn't directly describe an error similar to `CantInterleaveIdatChunks`,
-    /// but we require that a new sequence of consecutive `fdAT` chunks cannot appear unless we've
-    /// seen an `fcTL` chunk.
+    /// For `fdAT`, ancillary chunks may appear between `fdAT` chunks of the same animation frame,
+    /// but a new `fdAT` sequence cannot start before an `fcTL` chunk or after a critical chunk has
+    /// closed the previous frame's `fdAT` sequence.
     UnexpectedRestartOfDataChunkSequence {
         kind: ChunkType,
     },
@@ -578,9 +578,13 @@ pub struct StreamingDecoder {
     /// `false` when the first sequence of consecutive `IDAT` chunks ends.
     ready_for_idat_chunks: bool,
     /// Whether we are ready for a start of an `fdAT` chunk sequence.  Initially `false`.  Set to
-    /// `true` after encountering an `fcTL` chunk. Set to `false` when a sequence of consecutive
-    /// `fdAT` chunks ends.
+    /// `true` after encountering an `fcTL` chunk. Set to `false` when the frame's `fdAT` sequence
+    /// ends (at the next `fcTL` or a critical chunk).
     ready_for_fdat_chunks: bool,
+    /// Whether we have seen at least one `fdAT` chunk in the current animation frame that has not
+    /// yet been flushed. Tracked separately from `current_chunk.type_` because ancillary chunks
+    /// (such as `tEXt` or `tIME`) may appear between `fdAT` chunks.
+    in_fdat_sequence: bool,
     /// Whether we have already seen an iCCP chunk. Used to prevent parsing of duplicate iCCP chunks.
     have_iccp: bool,
     decode_options: DecodeOptions,
@@ -589,7 +593,7 @@ pub struct StreamingDecoder {
 
 struct ChunkState {
     /// The type of the current chunk.
-    /// Relevant for `IDAT` and `fdAT` which aggregate consecutive chunks of their own type.
+    /// Relevant for `IDAT` which aggregates consecutive chunks of its own type.
     type_: ChunkType,
 
     /// Partial crc until now.
@@ -640,6 +644,7 @@ impl StreamingDecoder {
             have_iccp: false,
             ready_for_idat_chunks: true,
             ready_for_fdat_chunks: false,
+            in_fdat_sequence: false,
             decode_options,
             limits: Limits { bytes: usize::MAX },
         }
@@ -655,6 +660,9 @@ impl StreamingDecoder {
         self.info = None;
         self.current_seq_no = None;
         self.have_idat = false;
+        self.ready_for_idat_chunks = true;
+        self.ready_for_fdat_chunks = false;
+        self.in_fdat_sequence = false;
     }
 
     /// Provides access to the inner `info` field
@@ -903,16 +911,17 @@ impl StreamingDecoder {
                         FormatErrorInner::ChunkBeforeIhdr { kind: type_str }.into(),
                     ));
                 }
-                if type_str != self.current_chunk.type_
-                    && (self.current_chunk.type_ == IDAT || self.current_chunk.type_ == chunk::fdAT)
-                {
+                let finishing_idat = self.current_chunk.type_ == IDAT && type_str != IDAT;
+                let finishing_fdat = self.in_fdat_sequence
+                    && (type_str == chunk::fcTL || chunk::is_critical(type_str));
+                if finishing_idat || finishing_fdat {
                     let finished = match image_data {
                         Some(image_data) => self.inflater.finish(image_data)?,
                         None => true,
                     };
 
                     // We ended up handling IDAT/fdAT data rather than the chunk
-                    // type header atually received. Thus rewind `self.state` to
+                    // type header actually received. Thus rewind `self.state` to
                     // what it was before this function was called.
                     self.state = Some(State::U32 {
                         kind,
@@ -922,11 +931,15 @@ impl StreamingDecoder {
 
                     if finished {
                         // We've processed all the image data necessary. Update
-                        // `current_chunk.type_`so this codepath isn't taken
-                        // again next time.
+                        // state so this codepath isn't taken again next time.
                         self.current_chunk.type_ = type_str;
-                        self.ready_for_idat_chunks = false;
-                        self.ready_for_fdat_chunks = false;
+                        if finishing_idat {
+                            self.ready_for_idat_chunks = false;
+                        }
+                        if finishing_fdat {
+                            self.in_fdat_sequence = false;
+                            self.ready_for_fdat_chunks = false;
+                        }
                         return Ok((0, Decoded::ImageDataFlushed));
                     } else {
                         // Report that we processed some image data without
@@ -1059,6 +1072,7 @@ impl StreamingDecoder {
                     self.current_chunk.crc.update(&data);
                 }
 
+                self.in_fdat_sequence = true;
                 self.state = Some(State::ImageData(chunk::fdAT));
                 Ok((consumed_bytes, Decoded::Nothing))
             }
@@ -1236,6 +1250,7 @@ impl StreamingDecoder {
         });
         self.inflater.reset();
         self.ready_for_fdat_chunks = self.have_idat;
+        self.in_fdat_sequence = false;
         let fc = FrameControl {
             sequence_number: next_seq_no,
             width: buf.read_be()?,
@@ -3809,5 +3824,135 @@ mod tests {
             assert_eq!(output_info.color_type, color_type);
             assert!(reader.info().trns.is_none());
         }
+    }
+
+    fn build_apng_with_text_between_fdats() -> Vec<u8> {
+        let frame0 = store_only_zlib(&[0, 0x11]);
+        let frame1 = store_only_zlib(&[0, 0x7f]);
+        let mut png = Vec::new();
+        write_png_sig(&mut png);
+        write_ihdr(&mut png, 1, 1, 8, crate::ColorType::Grayscale as u8, 0);
+        write_actl(
+            &mut png,
+            &crate::AnimationControl {
+                num_frames: 2,
+                num_plays: 0,
+            },
+        );
+        let mut fctl = crate::FrameControl {
+            sequence_number: 0,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        };
+        write_fctl(&mut png, &fctl);
+        write_chunk(&mut png, b"IDAT", &frame0);
+        fctl.sequence_number = 1;
+        write_fctl(&mut png, &fctl);
+        write_fdat(&mut png, 2, &frame1[..4]);
+        write_chunk(&mut png, b"tEXt", b"Comment\0interleaved");
+        write_fdat(&mut png, 3, &frame1[4..]);
+        write_iend(&mut png);
+        png
+    }
+
+    #[test]
+    fn test_apng_ancillary_chunk_between_fdat_chunks_static_finish() {
+        let png = build_apng_with_text_between_fdats();
+        let mut reader = Decoder::new(Cursor::new(png)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!(buf, [0x11]);
+        reader.finish().unwrap();
+        assert_eq!(reader.info().uncompressed_latin1_text.len(), 1);
+        assert_eq!(
+            reader.info().uncompressed_latin1_text[0].text,
+            "interleaved"
+        );
+    }
+
+    #[test]
+    fn test_apng_ancillary_chunk_between_fdat_chunks_animated() {
+        let png = build_apng_with_text_between_fdats();
+
+        // Whole-slice animated decode.
+        let mut reader = Decoder::new(Cursor::new(&png)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!(buf, [0x11]);
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!(buf, [0x7f]);
+        reader.finish().unwrap();
+        assert_eq!(reader.info().uncompressed_latin1_text.len(), 1);
+
+        // Byte-by-byte streaming animated decode.
+        let streaming = StreamingInput::new(png);
+        let mut reader = streaming.stream_input_until_reader_is_available();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        for expected in [[0x11], [0x7f]] {
+            loop {
+                match reader.next_frame(&mut buf) {
+                    Ok(_) => break,
+                    Err(DecodingError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+                        streaming.expose_next_byte()
+                    }
+                    Err(e) => panic!("unexpected error: {e:?}"),
+                }
+            }
+            assert_eq!(buf, expected);
+        }
+        loop {
+            match reader.finish() {
+                Ok(()) => break,
+                Err(DecodingError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+                    streaming.expose_next_byte()
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(reader.info().uncompressed_latin1_text.len(), 1);
+
+        // Truncated fdAT followed by an ancillary chunk and IEND must still fail.
+        let frame0 = store_only_zlib(&[0, 0x11]);
+        let frame1 = store_only_zlib(&[0, 0x7f]);
+        let mut trunc = Vec::new();
+        write_png_sig(&mut trunc);
+        write_ihdr(&mut trunc, 1, 1, 8, crate::ColorType::Grayscale as u8, 0);
+        write_actl(
+            &mut trunc,
+            &crate::AnimationControl {
+                num_frames: 2,
+                num_plays: 0,
+            },
+        );
+        let mut fctl = crate::FrameControl {
+            sequence_number: 0,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        };
+        write_fctl(&mut trunc, &fctl);
+        write_chunk(&mut trunc, b"IDAT", &frame0);
+        fctl.sequence_number = 1;
+        write_fctl(&mut trunc, &fctl);
+        write_fdat(&mut trunc, 2, &frame1[..4]);
+        write_chunk(&mut trunc, b"tEXt", b"Comment\0after-trunc-fdat");
+        write_iend(&mut trunc);
+
+        let mut reader = Decoder::new(Cursor::new(trunc)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let err = reader.next_frame(&mut buf).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DecodingError::Format(super::FormatError {
+                    inner: super::FormatErrorInner::CorruptFlateStream {
+                        err: fdeflate::DecompressionError::InsufficientInput
+                    }
+                })
+            ),
+            "unexpected error for truncated fdAT before tEXt + IEND: {err:?}"
+        );
     }
 }
