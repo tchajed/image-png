@@ -279,6 +279,9 @@ pub(crate) enum FormatErrorInner {
         /// The type of the unrecognized critical chunk.
         type_str: ChunkType,
     },
+    InvalidChunkType {
+        type_str: ChunkType,
+    },
     BadGammaValue,
 }
 
@@ -422,6 +425,9 @@ impl fmt::Display for FormatError {
             }
             UnrecognizedCriticalChunk { type_str } => {
                 write!(fmt, "Unrecognized critical chunk: {:?}", type_str)
+            }
+            InvalidChunkType { type_str } => {
+                write!(fmt, "Invalid chunk type: {:?}", type_str)
             }
             BadGammaValue => write!(fmt, "Bad gamma value."),
         }
@@ -898,6 +904,11 @@ impl StreamingDecoder {
             }
             U32ValueKind::Type { length } => {
                 let type_str = ChunkType(bytes);
+                if !type_str.0.iter().all(u8::is_ascii_alphabetic) {
+                    return Err(DecodingError::Format(
+                        FormatErrorInner::InvalidChunkType { type_str }.into(),
+                    ));
+                }
                 if self.info.is_none() && type_str != IHDR {
                     return Err(DecodingError::Format(
                         FormatErrorInner::ChunkBeforeIhdr { kind: type_str }.into(),
@@ -3630,8 +3641,8 @@ mod tests {
         let mut png = Vec::new();
         write_png_sig(&mut png);
         write_rgba8_ihdr_with_width(&mut png, width);
-        write_chunk(&mut png, b"uNK1", b"data1");
-        write_chunk(&mut png, b"uNK2", b"data2");
+        write_chunk(&mut png, b"uNKa", b"data1");
+        write_chunk(&mut png, b"uNKb", b"data2");
         write_chunk(
             &mut png,
             b"IDAT",
@@ -3641,7 +3652,7 @@ mod tests {
 
         let mut options = DecodeOptions::default();
         options
-            .set_captured_chunks(&[ChunkType(*b"uNK1"), ChunkType(*b"uNK2")])
+            .set_captured_chunks(&[ChunkType(*b"uNKa"), ChunkType(*b"uNKb")])
             .unwrap();
         let reader = Decoder::new_with_options(Cursor::new(png), options)
             .read_info()
@@ -3650,11 +3661,11 @@ mod tests {
             reader.info().captured_chunks,
             vec![
                 CapturedChunk {
-                    name: ChunkType(*b"uNK1"),
+                    name: ChunkType(*b"uNKa"),
                     data: b"data1".to_vec()
                 },
                 CapturedChunk {
-                    name: ChunkType(*b"uNK2"),
+                    name: ChunkType(*b"uNKb"),
                     data: b"data2".to_vec()
                 }
             ]
@@ -3808,6 +3819,33 @@ mod tests {
             let output_info = reader.next_frame(&mut buf).unwrap();
             assert_eq!(output_info.color_type, color_type);
             assert!(reader.info().trns.is_none());
+        }
+    }
+
+    #[test]
+    fn test_rejects_non_ascii_chunk_types() {
+        let idat = store_only_zlib(&[0, 0x7f]);
+        for bad_type in [*b"a000", *b"0000", *b"z\xffAB"] {
+            let mut png = Vec::new();
+            write_png_sig(&mut png);
+            write_ihdr(&mut png, 1, 1, 8, crate::ColorType::Grayscale as u8, 0);
+            write_chunk(&mut png, &bad_type, &[]);
+            write_chunk(&mut png, b"IDAT", &idat);
+            write_iend(&mut png);
+
+            let err = Decoder::new(Cursor::new(png))
+                .read_info()
+                .err()
+                .unwrap_or_else(|| panic!("expected error for chunk type {bad_type:?}"));
+            assert!(
+                matches!(
+                    err,
+                    DecodingError::Format(super::FormatError {
+                        inner: super::FormatErrorInner::InvalidChunkType { type_str }
+                    }) if type_str == ChunkType(bad_type)
+                ),
+                "unexpected error for {bad_type:?}: {err:?}"
+            );
         }
     }
 }
